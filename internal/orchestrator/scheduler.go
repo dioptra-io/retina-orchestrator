@@ -80,6 +80,18 @@ type unusedPD struct {
 	nearTTL                       uint8
 	nextHeaderKind                nextHeaderKind
 	evictionCount                 uint16
+	throttle                      uint16 // 1 - issuance probability, so the zero value is not throttled
+}
+
+func (u unusedPD) issuanceProb() float64 {
+	return 1 - float64(u.throttle)/math.MaxUint16
+}
+
+// setIssuanceProb caps throttle below MaxUint16 so a PD in the pool never
+// stores p = 0 and can always be drawn again.
+func (u *unusedPD) setIssuanceProb(p float64) {
+	t := math.Round((1 - min(max(p, 0), 1)) * math.MaxUint16)
+	u.throttle = uint16(min(t, math.MaxUint16-1)) //nolint:gosec // clamped to range
 }
 
 // newUnusedPD fails on a value that doesn't fit. A NextHeader variant added to
@@ -439,11 +451,13 @@ func NewScheduler(config *SchedulerConfig, logger *slog.Logger, metrics *Metrics
 const maxIssuanceLag = 100 * time.Millisecond
 
 // NextPD returns the next ProbingDirective candidate. It blocks until the
-// rate limit allows the next issuance, then runs a Bernoulli experiment to
-// decide whether to issue the directive. If the Bernoulli experiment fails,
-// the directive is replaced with a new candidate from the unused pool for the
-// same agent and protocol. Returns nil if the active set is empty, the
-// unused pool is exhausted, or ctx is canceled while waiting.
+// rate limit allows the next issuance, then runs a Bernoulli experiment, on a
+// probability recomputed from the current impact, to decide whether to issue
+// the directive. If the Bernoulli experiment fails, the directive is replaced
+// with a candidate from the unused pool for the same agent and protocol that
+// passed its own experiment (see drawFromPool), and the candidate is issued
+// in this slot. Returns nil if the active set is empty, the unused pool is
+// exhausted, or ctx is canceled while waiting.
 //
 // Issuance slots lie on a fixed grid spaced issuancePeriod apart, so a late
 // wakeup is made up by the following slots rather than lost, up to
@@ -462,6 +476,7 @@ func (s *Scheduler) NextPD(ctx context.Context) *model.ProbingDirective {
 	nextTime := s.lastIssuance.Add(s.issuancePeriod)
 	var issue bool
 	if pd != nil {
+		s.refreshIssuanceProb(pd)
 		// Bernoulli experiment is inside the mutex to avoid a data race on s.random,
 		// which is also accessed in replacePD under the mutex.
 		issue = s.random.Float64() < pd.issuanceProb
@@ -554,6 +569,7 @@ func (s *Scheduler) recycleOrEvict(pd *pdState, countEviction bool) {
 		// PD that came from a file or a diff.
 		u, err := newUnusedPD(pd.directive, count)
 		if err == nil {
+			u.setIssuanceProb(pd.issuanceProb)
 			ipVersion := ipIdx(pd.directive.IPVersion)
 			pools := s.unusedByAgent[agentID]
 			pools[ipVersion] = append(pools[ipVersion], u)
@@ -582,6 +598,9 @@ func (s *Scheduler) recycleOrEvict(pd *pdState, countEviction bool) {
 // the replacement is caused by consecutive misses (see recycleOrEvict). Must be
 // called with s.mutex held.
 func (s *Scheduler) replacePD(pd *pdState, countEviction bool) *pdState {
+	// Before removing its impact, so the probability stored with it in the
+	// pool reflects the load on its addresses as it leaves.
+	s.refreshIssuanceProb(pd)
 	s.removeImpact(pd.lastHitNearAddress, pd)
 	s.removeImpact(pd.lastHitFarAddress, pd)
 
@@ -593,9 +612,7 @@ func (s *Scheduler) replacePD(pd *pdState, countEviction bool) *pdState {
 
 	// Draw replacement before returning pd to the unused pool — if pd were added
 	// first, it could be randomly redrawn as its own replacement.
-	pools := s.unusedByAgent[agentID]
-	unused := pools[ipVersion]
-	if len(unused) == 0 {
+	if len(s.unusedByAgent[agentID][ipVersion]) == 0 {
 		// Active set permanently shrinks here — no fallback policy
 		// (draw from another agent/protocol, reset and reinsert) is
 		// implemented; left as a product decision, not guessed.
@@ -607,14 +624,7 @@ func (s *Scheduler) replacePD(pd *pdState, countEviction bool) *pdState {
 		return nil
 	}
 
-	drawIdx := s.random.IntN(len(unused))
-	rawReplacement := unused[drawIdx]
-	// Swap and shrink unused pool — O(1) removal without preserving order.
-	unused[drawIdx] = unused[len(unused)-1]
-	pools[ipVersion] = unused[:len(unused)-1]
-	s.unusedByAgent[agentID] = pools
-	s.metrics.PDsUnusedTotal.WithLabelValues(ipVersionLabel(pd.directive.IPVersion)).Dec()
-	replacement := rawReplacement.promote(agentID)
+	replacement := s.takeFromPool(agentID, ipVersion).promote(agentID)
 	s.pdMap[replacement.directive.ProbingDirectiveID] = replacement
 	s.randomizer.Replace(pd.directive.ProbingDirectiveID, replacement.directive.ProbingDirectiveID)
 	s.metrics.PDsActiveTotal.Inc()
@@ -623,6 +633,52 @@ func (s *Scheduler) replacePD(pd *pdState, countEviction bool) *pdState {
 	s.recycleOrEvict(pd, countEviction)
 
 	return replacement
+}
+
+// maxPoolDraws bounds the Bernoulli experiments run to pick one PD from a
+// pool, so a pool of mostly throttled PDs can't stall NextPD under the mutex.
+const maxPoolDraws = 32
+
+// drawFromPool returns the index of a PD in unused that passed a Bernoulli
+// experiment on its stored probability; losers stay in the pool untouched.
+// If every experiment fails, it returns the most probable candidate seen and
+// false, so the slot is still filled. unused must not be empty. Must be
+// called with s.mutex held.
+func (s *Scheduler) drawFromPool(unused []unusedPD) (int, bool) {
+	best, bestProb := 0, -1.0
+	for range maxPoolDraws {
+		i := s.random.IntN(len(unused))
+		p := unused[i].issuanceProb()
+		if s.random.Float64() < p {
+			return i, true
+		}
+		if p > bestProb {
+			best, bestProb = i, p
+		}
+	}
+	return best, false
+}
+
+// takeFromPool removes a PD chosen by drawFromPool from the agent's pool for
+// the given protocol (0 for v4, 1 for v6). The pool must not be empty. Must
+// be called with s.mutex held.
+func (s *Scheduler) takeFromPool(agentID string, protocol int) unusedPD {
+	pools := s.unusedByAgent[agentID]
+	unused := pools[protocol]
+	i, won := s.drawFromPool(unused)
+	if !won {
+		s.metrics.PDsPoolFallbackTotal.WithLabelValues(agentID, poolLabel(protocol)).Inc()
+		s.logger.Debug("No pool PD passed its Bernoulli experiment, taking the most probable candidate",
+			slog.String("agent_id", agentID),
+			slog.String("ip_version", poolLabel(protocol)))
+	}
+	u := unused[i]
+	// Swap and shrink unused pool — O(1) removal without preserving order.
+	unused[i] = unused[len(unused)-1]
+	pools[protocol] = unused[:len(unused)-1]
+	s.unusedByAgent[agentID] = pools
+	s.metrics.PDsUnusedTotal.WithLabelValues(poolLabel(protocol)).Dec()
+	return u
 }
 
 // ApplyDiff applies an incremental PD refresh. Removals from the unused pool
@@ -814,17 +870,12 @@ func (s *Scheduler) promoteUpTo(n, protocol int) int {
 	return promoted
 }
 
-// promoteOne moves the last unused PD of the agent's pool into the active
-// set. The pool must not be empty. Must be called with s.mutex held.
+// promoteOne moves a PD drawn from the agent's pool into the active set. Not
+// the last one: recycled PDs are appended there, so the tail holds the most
+// recently throttled. The pool must not be empty. Must be called with s.mutex
+// held.
 func (s *Scheduler) promoteOne(agentID string, protocol int) {
-	pools := s.unusedByAgent[agentID]
-	last := len(pools[protocol]) - 1
-	u := pools[protocol][last]
-	pools[protocol] = pools[protocol][:last]
-	s.unusedByAgent[agentID] = pools
-	s.metrics.PDsUnusedTotal.WithLabelValues(poolLabel(protocol)).Dec()
-
-	replacement := u.promote(agentID)
+	replacement := s.takeFromPool(agentID, protocol).promote(agentID)
 	s.pdMap[replacement.directive.ProbingDirectiveID] = replacement
 	s.randomizer.Add(replacement.directive.ProbingDirectiveID)
 	s.metrics.PDsActiveTotal.Inc()
@@ -871,31 +922,7 @@ func (s *Scheduler) UpdateFromFIE(fie *model.ForwardingInfoElement) error {
 		s.recordImpact(pd.lastHitFarAddress, pd)
 	}
 
-	numNearImpacts, numFarImpacts := 0, 0
-	if pd.lastHitNearAddress != nil {
-		if rec, ok := s.impactRecords[ipKey(pd.lastHitNearAddress)]; ok {
-			numNearImpacts = len(rec.pds)
-		}
-	}
-	if pd.lastHitFarAddress != nil {
-		if rec, ok := s.impactRecords[ipKey(pd.lastHitFarAddress)]; ok {
-			numFarImpacts = len(rec.pds)
-		}
-	}
-
-	maxImpacts := max(numNearImpacts, numFarImpacts)
-	switch {
-	case pd.markedForRemoval:
-		// Keep the probability ApplyDiff zeroed, or the eviction is canceled.
-		pd.issuanceProb = 0
-	case maxImpacts <= 1:
-		pd.issuanceProb = 1.0
-	default:
-		// Actual active-set size, not the configured target — it's an
-		// upper bound and can shrink (see replacePD).
-		cycleDuration := float64(len(s.pdMap)) / s.config.IssuanceRate
-		pd.issuanceProb = min(1.0, s.config.ImpactThreshold*cycleDuration/float64(maxImpacts))
-	}
+	pd.issuanceProb = s.issuanceProbFor(pd)
 
 	if fie.NearInfo == nil || fie.FarInfo == nil {
 		pd.consecutiveMisses++
@@ -912,6 +939,47 @@ func (s *Scheduler) UpdateFromFIE(fie *model.ForwardingInfoElement) error {
 	}
 
 	return nil
+}
+
+// issuanceProbFor computes the issuance probability of pd from the number of
+// active PDs impacting its last near and far addresses. Must be called with
+// s.mutex held.
+func (s *Scheduler) issuanceProbFor(pd *pdState) float64 {
+	numNearImpacts, numFarImpacts := 0, 0
+	if pd.lastHitNearAddress != nil {
+		if rec, ok := s.impactRecords[ipKey(pd.lastHitNearAddress)]; ok {
+			numNearImpacts = len(rec.pds)
+		}
+	}
+	if pd.lastHitFarAddress != nil {
+		if rec, ok := s.impactRecords[ipKey(pd.lastHitFarAddress)]; ok {
+			numFarImpacts = len(rec.pds)
+		}
+	}
+
+	maxImpacts := max(numNearImpacts, numFarImpacts)
+	switch {
+	case pd.markedForRemoval:
+		// Keep the probability ApplyDiff zeroed, or the eviction is canceled.
+		return 0
+	case maxImpacts <= 1:
+		return 1.0
+	default:
+		// Actual active-set size, not the configured target — it's an
+		// upper bound and can shrink (see replacePD).
+		cycleDuration := float64(len(s.pdMap)) / s.config.IssuanceRate
+		return min(1.0, s.config.ImpactThreshold*cycleDuration/float64(maxImpacts))
+	}
+}
+
+// refreshIssuanceProb recomputes pd's probability from the current impact,
+// which may have changed since its last FIE. A PD with no address yet keeps
+// its probability. Must be called with s.mutex held.
+func (s *Scheduler) refreshIssuanceProb(pd *pdState) {
+	if pd.lastHitNearAddress == nil && pd.lastHitFarAddress == nil {
+		return
+	}
+	pd.issuanceProb = s.issuanceProbFor(pd)
 }
 
 // recordImpact records that the given PD is impacting the specified address.

@@ -62,6 +62,9 @@ func TestNewMetrics_WithRegistry(t *testing.T) {
 	if m.PDsEvictedTotal == nil {
 		t.Error("expected PDsEvictedTotal to be non-nil")
 	}
+	if m.PDsPoolFallbackTotal == nil {
+		t.Error("expected PDsPoolFallbackTotal to be non-nil")
+	}
 	if m.PDsUnusedTotal == nil {
 		t.Error("expected PDsUnusedTotal to be non-nil")
 	}
