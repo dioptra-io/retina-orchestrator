@@ -1375,8 +1375,16 @@ func TestApplyDiff_PromotesFromUnusedPoolAfterExhaustion(t *testing.T) {
 	if got := s.randomizer.Len(); got != 2 {
 		t.Errorf("expected the randomizer back to 2 after top-up, got %d", got)
 	}
-	if _, ok := s.pdMap[10]; !ok {
-		t.Error("expected the newly inserted PD to be the one promoted")
+	// The pool holds both the recycled pd1 and the inserted pd10, and the
+	// promotion is a draw between them, so either may be the one promoted.
+	var promoted uint64
+	for id := range s.pdMap {
+		if id != 2 {
+			promoted = id
+		}
+	}
+	if promoted != 1 && promoted != 10 {
+		t.Fatalf("expected pd1 or pd10 to be promoted, got pd %d", promoted)
 	}
 
 	// And it should actually be drawable, not just present in pdMap.
@@ -1387,7 +1395,7 @@ func TestApplyDiff_PromotesFromUnusedPoolAfterExhaustion(t *testing.T) {
 			seen[pd.ProbingDirectiveID] = true
 		}
 	}
-	if !seen[10] {
+	if !seen[promoted] {
 		t.Error("expected the promoted PD to be drawable via NextPD")
 	}
 }
@@ -2636,5 +2644,181 @@ func TestRecycleOrEvict_EvictsPDThatCannotBePacked(t *testing.T) {
 	}
 	if got := len(s.unusedByAgent["agent-a"][0]); got != 0 {
 		t.Errorf("agent-a unused pool = %d, want 0", got)
+	}
+}
+
+// -- responsible probing: pool probabilities ----------------------------------
+
+// probTolerance is the precision lost by storing a probability in throttle.
+const probTolerance = 1.0 / math.MaxUint16
+
+func makeAgentPD(id uint64) *wire.ProbingDirective {
+	return &wire.ProbingDirective{ProbingDirectiveId: id, AgentId: "agent-a", IpVersion: wire.IPVersion_IP_VERSION_IPV4, DestinationAddress: "192.0.2.1"}
+}
+
+func packAgentPD(t *testing.T, id uint64) unusedPD {
+	t.Helper()
+	u, err := newUnusedPD(makeModelPD(t, id, "agent-a", wire.IPVersion_IP_VERSION_IPV4, "192.0.2.1"), 0)
+	if err != nil {
+		t.Fatalf("packPD: %v", err)
+	}
+	return u
+}
+
+func pooledPD(t *testing.T, s *Scheduler, agentID string, id uint64) unusedPD {
+	t.Helper()
+	for _, pool := range s.unusedByAgent[agentID] {
+		for _, u := range pool {
+			if u.probingDirectiveID == id {
+				return u
+			}
+		}
+	}
+	t.Fatalf("PD %d not in %s's unused pool", id, agentID)
+	return unusedPD{}
+}
+
+func TestUnusedPD_IssuanceProbEncoding(t *testing.T) {
+	t.Parallel()
+	if got := (unusedPD{}).issuanceProb(); got != 1.0 {
+		t.Errorf("zero value: issuanceProb = %v, want 1", got)
+	}
+	for _, p := range []float64{1, 0.5, 0.25, 0.01, 0.001} {
+		var u unusedPD
+		u.setIssuanceProb(p)
+		if got := u.issuanceProb(); math.Abs(got-p) > probTolerance {
+			t.Errorf("setIssuanceProb(%v): issuanceProb = %v", p, got)
+		}
+	}
+	// A PD in the pool must always be drawable again.
+	for _, p := range []float64{0, -1, 1e-9} {
+		var u unusedPD
+		u.setIssuanceProb(p)
+		if got := u.issuanceProb(); got <= 0 {
+			t.Errorf("setIssuanceProb(%v): issuanceProb = %v, want > 0", p, got)
+		}
+	}
+	var u unusedPD
+	u.setIssuanceProb(2)
+	if got := u.issuanceProb(); got != 1.0 {
+		t.Errorf("setIssuanceProb(2): issuanceProb = %v, want 1", got)
+	}
+}
+
+func TestReplacePD_StoresIssuanceProbInPool(t *testing.T) {
+	t.Parallel()
+	s := newTestSchedulerWithConfig(t, []*wire.ProbingDirective{makeAgentPD(1), makeAgentPD(2)}, 1, 3, 3)
+	s.pdMap[1].issuanceProb = 0.25 // no address yet, so the refresh in replacePD keeps it
+
+	s.mutex.Lock()
+	s.replacePD(s.pdMap[1], false)
+	s.mutex.Unlock()
+
+	if got := pooledPD(t, s, "agent-a", 1).issuanceProb(); math.Abs(got-0.25) > probTolerance {
+		t.Errorf("pooled issuanceProb = %v, want 0.25", got)
+	}
+}
+
+// pd1's probability is last computed when it is alone on addr; pd2 and pd3
+// reach addr afterwards. The probability stored with pd1 in the pool must
+// reflect the three PDs, not the stale value.
+func TestReplacePD_RecomputesIssuanceProbOnLeaving(t *testing.T) {
+	t.Parallel()
+	s := newTestSchedulerWithConfig(t,
+		[]*wire.ProbingDirective{makeAgentPD(1), makeAgentPD(2), makeAgentPD(3), makeAgentPD(4)}, 3, 3, 3)
+	addr := net.ParseIP("10.0.0.1")
+
+	if err := s.UpdateFromFIE(makeFIEFull(1, addr, net.ParseIP("10.0.1.1"))); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if s.pdMap[1].issuanceProb != 1.0 {
+		t.Fatalf("expected pd1 alone on addr to have issuanceProb 1, got %v", s.pdMap[1].issuanceProb)
+	}
+	for _, id := range []uint64{2, 3} {
+		if err := s.UpdateFromFIE(makeFIEFull(id, addr, net.ParseIP(fmt.Sprintf("10.0.1.%d", id)))); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	}
+
+	cycleDuration := float64(len(s.pdMap)) / s.config.IssuanceRate
+	want := min(1.0, s.config.ImpactThreshold*cycleDuration/3)
+
+	s.mutex.Lock()
+	s.replacePD(s.pdMap[1], false)
+	s.mutex.Unlock()
+
+	if got := pooledPD(t, s, "agent-a", 1).issuanceProb(); math.Abs(got-want) > probTolerance {
+		t.Errorf("pooled issuanceProb = %v, want %v", got, want)
+	}
+}
+
+func TestDrawFromPool_PrefersUnthrottled(t *testing.T) {
+	t.Parallel()
+	s := newTestSchedulerWithConfig(t, []*wire.ProbingDirective{makeAgentPD(1)}, 1, 3, 3)
+	throttled := packAgentPD(t, 10)
+	throttled.throttle = math.MaxUint16 // p = 0, which setIssuanceProb never stores: it can never win
+	pool := []unusedPD{throttled, packAgentPD(t, 11)}
+
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	for range 100 {
+		i, won := s.drawFromPool(pool)
+		if !won || pool[i].probingDirectiveID != 11 {
+			t.Fatalf("drew pd %d (won=%v), want the unthrottled pd 11", pool[i].probingDirectiveID, won)
+		}
+	}
+}
+
+func TestTakeFromPool_FallbackWhenEveryDrawFails(t *testing.T) {
+	t.Parallel()
+	s := newTestSchedulerWithConfig(t, []*wire.ProbingDirective{makeAgentPD(1)}, 1, 3, 3)
+	a, b := packAgentPD(t, 10), packAgentPD(t, 11)
+	a.throttle, b.throttle = math.MaxUint16, math.MaxUint16
+	s.unusedByAgent["agent-a"] = [2][]unusedPD{{a, b}}
+
+	s.mutex.Lock()
+	u := s.takeFromPool("agent-a", 0)
+	s.mutex.Unlock()
+
+	if u.probingDirectiveID != 10 && u.probingDirectiveID != 11 {
+		t.Errorf("took pd %d, want pd 10 or 11", u.probingDirectiveID)
+	}
+	if got := len(s.unusedByAgent["agent-a"][0]); got != 1 {
+		t.Errorf("pool = %d, want 1: the slot must still be filled", got)
+	}
+	if got := testutil.ToFloat64(s.metrics.PDsPoolFallbackTotal.WithLabelValues("agent-a", "4")); got != 1 {
+		t.Errorf("PDsPoolFallbackTotal = %v, want 1", got)
+	}
+}
+
+// pd1's last FIE leaves it alone on addr (p = 1); two more PDs reach addr
+// before its next turn. NextPD must draw on the recomputed probability, so
+// pd1 loses and pd2 takes the slot.
+func TestNextPD_RecomputesIssuanceProbAtDrawTime(t *testing.T) {
+	t.Parallel()
+	s := newTestSchedulerWithConfig(t, []*wire.ProbingDirective{makeAgentPD(1), makeAgentPD(2)}, 1, 3, 3)
+	addr := net.ParseIP("10.0.0.1")
+
+	if err := s.UpdateFromFIE(makeFIEFull(1, addr, net.ParseIP("10.0.1.1"))); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if s.pdMap[1].issuanceProb != 1.0 {
+		t.Fatalf("expected pd1 alone on addr to have issuanceProb 1, got %v", s.pdMap[1].issuanceProb)
+	}
+	// Stand-ins for active PDs of other agents: only the count matters.
+	rec := s.impactRecords[ipKey(addr)]
+	rec.pds[100] = &pdState{}
+	rec.pds[101] = &pdState{}
+
+	cycleDuration := float64(len(s.pdMap)) / s.config.IssuanceRate
+	want := min(1.0, s.config.ImpactThreshold*cycleDuration/3)
+
+	s.issuancePeriod = 0
+	pd := s.NextPD(context.Background())
+	if pd == nil || pd.ProbingDirectiveID != 2 {
+		t.Fatalf("expected pd1 to lose its draw and pd2 to replace it, got %v", pd)
+	}
+	if got := pooledPD(t, s, "agent-a", 1).issuanceProb(); math.Abs(got-want) > probTolerance {
+		t.Errorf("pooled issuanceProb = %v, want %v", got, want)
 	}
 }

@@ -28,6 +28,7 @@ type Metrics struct {
 	PDsReplacedBernoulliTotal *prometheus.CounterVec
 	PDsReplacedMissTotal      *prometheus.CounterVec
 	PDsEvictedTotal           *prometheus.CounterVec
+	PDsPoolFallbackTotal      *prometheus.CounterVec
 	PDsUnusedTotal            *prometheus.GaugeVec
 	// PDsActiveTotal is not per-agent since the active set is shared across agents.
 	PDsActiveTotal prometheus.Gauge
@@ -99,6 +100,10 @@ func NewMetrics(registry prometheus.Registerer) *Metrics {
 			Name: "retina_orchestrator_pds_evicted_total",
 			Help: "Total number of probing directives permanently evicted from the pool, labeled by agent ID.",
 		}, []string{"agent_id"}),
+		PDsPoolFallbackTotal: factory.NewCounterVec(prometheus.CounterOpts{
+			Name: "retina_orchestrator_pds_pool_fallback_total",
+			Help: "Total number of PDs taken from the unused pool without passing their Bernoulli experiment, after every draw failed, labeled by agent ID and IP version (4 or 6).",
+		}, []string{"agent_id", "ip_version"}),
 		PDsUnusedTotal: factory.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "retina_orchestrator_pds_unused_total",
 			Help: "Current number of probing directives in the unused pool, labeled by IP version (4 or 6).",
