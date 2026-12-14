@@ -5,7 +5,7 @@
 **Retina Architecture:**
 - **PD source**: Produces probing directives (PDs) as JSONL files: the
   [Generator](https://github.com/dioptra-io/retina-generator) or the
-  [retina-iris-pds](https://github.com/dioptra-io/o/retina-iris-pds) pipeline for
+  [retina-iris-pds](https://github.com/dioptra-io/retina-iris-pds) pipeline for
   Iris-derived directives
 - **[Orchestrator](https://github.com/dioptra-io/retina-orchestrator)** (this component): Loads PD files,
   distributes directives to agents, collects forwarding info elements (FIEs), forwards them to the API
